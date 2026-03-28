@@ -980,6 +980,10 @@ func (a *App) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 			if authed {
 				_ = a.saveTaskResult(env.AgentID, env.Payload)
 			}
+		case "probe_result":
+			if authed {
+				_ = a.saveProbeResult(env.AgentID, env.Payload)
+			}
 		case "terminal_data":
 			if authed {
 				_ = a.forwardTerminalData(env.Payload)
@@ -1108,6 +1112,31 @@ func (a *App) saveTaskResult(agentID string, payload map[string]any) error {
 		"output":   output,
 	})
 	return a.recordEvent(agentID, "task_result", "task result received")
+}
+
+func (a *App) saveProbeResult(agentID string, payload map[string]any) error {
+	var targetID int64
+	switch value := payload["target_id"].(type) {
+	case float64:
+		targetID = int64(value)
+	case string:
+		targetID, _ = strconv.ParseInt(value, 10, 64)
+	}
+
+	success, _ := payload["success"].(bool)
+	latencyMs := intValue(payload["latency_ms"], 0)
+	errMsg := stringValue(payload["error"])
+
+	status := "healthy"
+	if !success {
+		status = "critical"
+	}
+	summary := "probe ok"
+	if errMsg != "" {
+		summary = errMsg
+	}
+
+	return a.recordMonitorResult(targetID, status, latencyMs, summary, nowUTC())
 }
 
 func (a *App) writeBackTaskRun(taskID int64, agentID, status, command, output string) error {
@@ -1273,7 +1302,15 @@ func (a *App) ensureAlertRuleWebhookColumn(ctx context.Context) error {
 }
 
 func (a *App) startBackgroundLoops() {
-	a.backgroundWG.Add(1)
+	a.backgroundWG.Add(3)
+	go func() {
+		defer a.backgroundWG.Done()
+		startMonitorScheduler(a)
+	}()
+	go func() {
+		defer a.backgroundWG.Done()
+		startAlertEngine(a)
+	}()
 	go func() {
 		defer a.backgroundWG.Done()
 		ticker := time.NewTicker(1 * time.Second)
@@ -1283,50 +1320,20 @@ func (a *App) startBackgroundLoops() {
 			case <-a.backgroundCtx.Done():
 				return
 			case <-ticker.C:
-				a.runMonitorScheduler()
 				a.runTaskScheduler()
 			}
 		}
 	}()
 }
 
-func (a *App) runMonitorScheduler() {
-	type scheduledMonitor struct {
-		id        int64
-		typ       string
-		target    string
-		schedule  string
-		threshold int64
+func (a *App) activeAgents() []string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	agents := make([]string, 0, len(a.agentConns))
+	for id := range a.agentConns {
+		agents = append(agents, id)
 	}
-	rows, err := a.db.Query(`SELECT id, type, target, schedule, threshold FROM monitor_targets ORDER BY id`)
-	if err != nil {
-		return
-	}
-	var monitors []scheduledMonitor
-	for rows.Next() {
-		var monitor scheduledMonitor
-		if err := rows.Scan(&monitor.id, &monitor.typ, &monitor.target, &monitor.schedule, &monitor.threshold); err != nil {
-			continue
-		}
-		monitors = append(monitors, monitor)
-	}
-	_ = rows.Close()
-
-	for _, monitor := range monitors {
-		interval := parseMonitorSchedule(monitor.schedule)
-		if interval <= 0 {
-			continue
-		}
-		_, _, checkedAt := a.monitorLatest(monitor.id)
-		if checkedAt != "" {
-			lastChecked, err := time.Parse(time.RFC3339, checkedAt)
-			if err == nil && time.Since(lastChecked) < interval {
-				continue
-			}
-		}
-		status, latency, summary := a.executeMonitorCheck(monitor.typ, monitor.target, monitor.threshold)
-		_ = a.recordMonitorResult(monitor.id, status, latency, summary, nowUTC())
-	}
+	return agents
 }
 
 func (a *App) runTaskScheduler() {
@@ -1743,6 +1750,9 @@ func (a *App) recordMonitorResult(monitorID int64, status string, latency int64,
 	if err := a.db.QueryRow(`SELECT name, target, agent_id FROM monitor_targets WHERE id = ?`, monitorID).Scan(&monitorName, &monitorTarget, &agentID); err != nil {
 		return err
 	}
+	var oldStatus string
+	_ = a.db.QueryRow(`SELECT status FROM monitor_results_latest WHERE monitor_id = ?`, monitorID).Scan(&oldStatus)
+
 	if summary == "" {
 		summary = monitorName + " probe result"
 	}
@@ -1758,7 +1768,11 @@ func (a *App) recordMonitorResult(monitorID int64, status string, latency int64,
 		monitorID, agentID, monitorTarget, status, latency, summary, checkedAt); err != nil {
 		return err
 	}
-	_ = a.recordEvent(agentID, "monitor_result", summary)
+
+	if oldStatus != "" && oldStatus != status {
+		_ = a.recordEvent(agentID, "monitor_flap", "monitor "+monitorName+" changed from "+oldStatus+" to "+status)
+	}
+
 	a.broadcast("monitor.result", map[string]any{
 		"monitor_id": monitorID,
 		"agent_id":   agentID,
@@ -2161,6 +2175,22 @@ func (a *App) broadcast(messageType string, payload map[string]any) {
 			a.mu.Unlock()
 			_ = conn.Close()
 		}
+	}
+}
+
+func (a *App) sendAgentEnvelope(agentID, kind string, payload map[string]any) {
+	a.mu.RLock()
+	conn, ok := a.agentConns[agentID]
+	a.mu.RUnlock()
+	if !ok {
+		return
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+	if err := conn.WriteJSON(agentEnvelope(kind, agentID, "", payload)); err != nil {
+		a.mu.Lock()
+		delete(a.agentConns, agentID)
+		a.mu.Unlock()
+		_ = conn.Close()
 	}
 }
 

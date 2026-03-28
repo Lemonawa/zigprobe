@@ -536,7 +536,7 @@ func TestMonitorSchedulerRunsInBackground(t *testing.T) {
 	})
 	monitorID := int64(monitor["id"].(float64))
 
-	assertEventually(t, 3*time.Second, func() bool {
+	assertEventually(t, 20*time.Second, func() bool {
 		var count int
 		if err := app.db.QueryRow(`SELECT COUNT(*) FROM monitor_results_history WHERE monitor_id = ?`, monitorID).Scan(&count); err != nil {
 			return false

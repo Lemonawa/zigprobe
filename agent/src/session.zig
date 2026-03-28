@@ -120,6 +120,15 @@ const AgentConnection = struct {
         });
     }
 
+    fn sendProbeResult(self: *AgentConnection, target_id: i64, success: bool, latency_ms: u64, error_msg: ?[]const u8) !void {
+        try self.sendEnvelope("probe_result", ProbeResultPayload{
+            .target_id = target_id,
+            .success = success,
+            .latency_ms = latency_ms,
+            .@"error" = error_msg,
+        });
+    }
+
     fn sendEnvelope(self: *AgentConnection, kind: []const u8, payload: anytype) !void {
         self.send_mutex.lock();
         defer self.send_mutex.unlock();
@@ -248,7 +257,37 @@ fn handleServerEnvelope(session: *AgentConnection, text: []const u8) !bool {
         return true;
     }
 
+    if (std.mem.eql(u8, envelope.type, "probe_assign")) {
+        const target_id = intOrDefault(envelope.payload.object.get("target_id"), 0);
+        const probe_type = stringOrDefault(envelope.payload.object.get("type"), "http");
+        const target = stringOrDefault(envelope.payload.object.get("target"), "");
+
+        // Copy strings to pass to thread safely
+        var thread_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        errdefer thread_arena.deinit();
+
+        const arena = thread_arena.allocator();
+        const probe_type_dup = try arena.dupe(u8, probe_type);
+        const target_dup = try arena.dupe(u8, target);
+
+        const thread = try std.Thread.spawn(.{}, runProbeThread, .{ session, target_id, probe_type_dup, target_dup, thread_arena });
+        thread.detach();
+        return true;
+    }
+
     return false;
+}
+
+fn runProbeThread(session: *AgentConnection, target_id: i64, probe_type: []const u8, target: []const u8, arena_allocator: std.heap.ArenaAllocator) void {
+    var arena = arena_allocator;
+    defer arena.deinit();
+
+    const probe_runner = @import("modules/site_probe_runner.zig");
+    const result = probe_runner.runProbe(arena.allocator(), probe_type, target);
+
+    session.sendProbeResult(target_id, result.success, result.latency_ms, result.error_msg) catch |err| {
+        std.debug.print("Failed to send probe result: {}\n", .{err});
+    };
 }
 
 fn fallbackTaskExecution(allocator: std.mem.Allocator, command: []const u8, err: anyerror) !task_executor.TaskExecution {
@@ -341,4 +380,11 @@ const TerminalDataPayload = struct {
 const TerminalClosedPayload = struct {
     session_id: []const u8,
     reason: []const u8,
+};
+
+const ProbeResultPayload = struct {
+    target_id: i64,
+    success: bool,
+    latency_ms: u64,
+    @"error": ?[]const u8,
 };
