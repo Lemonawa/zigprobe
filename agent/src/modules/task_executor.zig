@@ -30,12 +30,41 @@ pub const Executor = struct {
 
     pub fn execute(self: Executor, allocator: std.mem.Allocator, command: []const u8) !TaskExecution {
         if (self.policy == .disabled) return error.Disabled;
+        if (!isAllowed(command)) return error.Forbidden;
+
+        const result = try std.process.Child.run(.{
+            .allocator = allocator,
+            .argv = &.{ "sh", "-c", command },
+            .max_output_bytes = 32 * 1024,
+        });
+        const exit_code: i32 = switch (result.term) {
+            .Exited => |code| code,
+            else => 1,
+        };
+
         return .{
             .command = try allocator.dupe(u8, command),
-            .success = false,
-            .exit_code = 0,
-            .stdout = try allocator.dupe(u8, ""),
-            .stderr = try allocator.dupe(u8, "task execution is not implemented yet"),
+            .success = exit_code == 0,
+            .exit_code = exit_code,
+            .stdout = result.stdout,
+            .stderr = result.stderr,
         };
     }
 };
+
+pub fn isAllowed(command: []const u8) bool {
+    const prefixes = [_][]const u8{
+        "uptime",
+        "df",
+        "whoami",
+        "uname",
+        "echo",
+        "export",
+        "printf",
+    };
+
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, command, prefix)) return true;
+    }
+    return false;
+}

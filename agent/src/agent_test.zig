@@ -3,6 +3,7 @@ const std = @import("std");
 const config = @import("config.zig");
 const protocol = @import("protocol.zig");
 const modules = @import("modules.zig");
+const terminal_bridge = @import("modules/terminal_bridge.zig");
 const transport = @import("transport.zig");
 
 test "loads agent config from json" {
@@ -103,4 +104,40 @@ test "decodes server text frame" {
     defer std.testing.allocator.free(payload);
 
     try std.testing.expectEqualStrings(frame, payload);
+}
+
+test "terminal bridge executes allowed command" {
+    var bridge = terminal_bridge.TerminalBridge.init(true);
+    var session = try bridge.open(std.testing.allocator, "term-1");
+    defer session.deinit(std.testing.allocator);
+
+    const output = try bridge.input(std.testing.allocator, &session, "echo hello");
+    defer std.testing.allocator.free(output);
+
+    try std.testing.expect(std.mem.indexOf(u8, output, "hello") != null);
+}
+
+test "terminal bridge rejects forbidden command" {
+    var bridge = terminal_bridge.TerminalBridge.init(true);
+    var session = try bridge.open(std.testing.allocator, "term-2");
+    defer session.deinit(std.testing.allocator);
+
+    const output = try bridge.input(std.testing.allocator, &session, "rm -rf /tmp/nope");
+    defer std.testing.allocator.free(output);
+
+    try std.testing.expect(std.mem.indexOf(u8, output, "forbidden") != null);
+}
+
+test "terminal bridge preserves shell state across inputs" {
+    var bridge = terminal_bridge.TerminalBridge.init(true);
+    var session = try bridge.open(std.testing.allocator, "term-3");
+    defer session.deinit(std.testing.allocator);
+
+    const first = try bridge.input(std.testing.allocator, &session, "export ZIGPROBE_STATE=hello");
+    defer std.testing.allocator.free(first);
+
+    const second = try bridge.input(std.testing.allocator, &session, "printf %s \"$ZIGPROBE_STATE\"");
+    defer std.testing.allocator.free(second);
+
+    try std.testing.expect(std.mem.indexOf(u8, second, "hello") != null);
 }

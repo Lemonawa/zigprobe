@@ -46,6 +46,7 @@ const AgentConnection = struct {
     seq: u64,
     running: std.atomic.Value(bool),
     send_mutex: std.Thread.Mutex,
+    terminal_session: ?@import("modules/terminal_bridge.zig").Session = null,
 
     fn sendHello(self: *AgentConnection, host: host_info.Sample) !void {
         try self.sendEnvelope("hello", HelloPayload{
@@ -102,6 +103,20 @@ const AgentConnection = struct {
             .exit_code = result.exit_code,
             .stdout = result.stdout,
             .stderr = result.stderr,
+        });
+    }
+
+    fn sendTerminalData(self: *AgentConnection, session_id: []const u8, data: []const u8) !void {
+        try self.sendEnvelope("terminal_data", TerminalDataPayload{
+            .session_id = session_id,
+            .data = data,
+        });
+    }
+
+    fn sendTerminalClosed(self: *AgentConnection, session_id: []const u8, reason: []const u8) !void {
+        try self.sendEnvelope("terminal_closed", TerminalClosedPayload{
+            .session_id = session_id,
+            .reason = reason,
         });
     }
 
@@ -187,6 +202,52 @@ fn handleServerEnvelope(session: *AgentConnection, text: []const u8) !bool {
         return true;
     }
 
+    if (std.mem.eql(u8, envelope.type, "terminal_open")) {
+        const session_id = stringOrDefault(envelope.payload.object.get("session_id"), "term-unknown");
+        if (session.terminal_session) |*existing| {
+            existing.deinit(session.allocator);
+            session.terminal_session = null;
+        }
+        session.terminal_session = try session.runtime.terminal_bridge.open(session.allocator, session_id);
+        try session.sendTerminalData(session_id, "terminal bridge connected");
+        return true;
+    }
+
+    if (std.mem.eql(u8, envelope.type, "terminal_input")) {
+        const session_id = stringOrDefault(envelope.payload.object.get("session_id"), "term-unknown");
+        const data = stringOrDefault(envelope.payload.object.get("data"), "");
+        if (session.terminal_session) |*term| {
+            const echoed = try session.runtime.terminal_bridge.input(session.allocator, term, data);
+            defer session.allocator.free(echoed);
+            try session.sendTerminalData(session_id, echoed);
+        } else {
+            try session.sendTerminalData(session_id, "terminal session not open");
+        }
+        return true;
+    }
+
+    if (std.mem.eql(u8, envelope.type, "terminal_resize")) {
+        const session_id = stringOrDefault(envelope.payload.object.get("session_id"), "term-unknown");
+        if (session.terminal_session) |*term| {
+            const rows = intOrDefault(envelope.payload.object.get("rows"), 24);
+            const cols = intOrDefault(envelope.payload.object.get("cols"), 80);
+            try session.runtime.terminal_bridge.resize(term, @intCast(rows), @intCast(cols));
+            try session.sendTerminalData(session_id, "terminal resized");
+        }
+        return true;
+    }
+
+    if (std.mem.eql(u8, envelope.type, "terminal_close")) {
+        const session_id = stringOrDefault(envelope.payload.object.get("session_id"), "term-unknown");
+        const reason = stringOrDefault(envelope.payload.object.get("reason"), "closed_by_host");
+        if (session.terminal_session) |*term| {
+            term.deinit(session.allocator);
+            session.terminal_session = null;
+        }
+        try session.sendTerminalClosed(session_id, reason);
+        return true;
+    }
+
     return false;
 }
 
@@ -208,6 +269,17 @@ fn stringOrDefault(value: ?std.json.Value, default_value: []const u8) []const u8
     if (value) |v| {
         switch (v) {
             .string => |s| return s,
+            else => return default_value,
+        }
+    }
+    return default_value;
+}
+
+fn intOrDefault(value: ?std.json.Value, default_value: i64) i64 {
+    if (value) |v| {
+        switch (v) {
+            .integer => |i| return i,
+            .float => |f| return @intFromFloat(f),
             else => return default_value,
         }
     }
@@ -259,4 +331,14 @@ const TaskResultPayload = struct {
     exit_code: i32,
     stdout: []const u8,
     stderr: []const u8,
+};
+
+const TerminalDataPayload = struct {
+    session_id: []const u8,
+    data: []const u8,
+};
+
+const TerminalClosedPayload = struct {
+    session_id: []const u8,
+    reason: []const u8,
 };
