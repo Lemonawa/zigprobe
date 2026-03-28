@@ -1,0 +1,7 @@
+web/node_modules/
+web/dist/
+agent/.zig-cache/
+agent/zig-out/
+*.db
+*.db-shm
+*.db-wal
