@@ -48,58 +48,92 @@ const AgentConnection = struct {
     send_mutex: std.Thread.Mutex,
 
     fn sendHello(self: *AgentConnection, host: host_info.Sample) !void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        try self.sendEnvelope("hello", try helloPayload(arena.allocator(), host));
+        try self.sendEnvelope("hello", HelloPayload{
+            .hostname = host.hostname,
+            .platform = host.platform,
+            .arch = host.arch,
+            .kernel = host.kernel,
+            .agent_version = host.agent_version,
+        });
     }
 
     fn sendAuth(self: *AgentConnection) !void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        try self.sendEnvelope("auth", try authPayload(arena.allocator(), self.runtime.config.token));
+        try self.sendEnvelope("auth", AuthPayload{ .token = self.runtime.config.token });
     }
 
     fn sendCapabilities(self: *AgentConnection) !void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        try self.sendEnvelope("capabilities", try capabilitiesPayload(arena.allocator(), self.runtime.registry.iter()));
+        const defs = self.runtime.registry.iter();
+        var caps: [16]CapabilityPayload = undefined;
+        if (defs.len > caps.len) return error.TooManyCapabilities;
+        for (defs, 0..) |definition, index| {
+            caps[index] = .{
+                .name = definition.name,
+                .version = definition.version,
+                .enabled = definition.enabled_by_default,
+            };
+        }
+        try self.sendEnvelope("capabilities", CapabilitiesPayload{ .modules = caps[0..defs.len] });
     }
 
-    fn sendTelemetry(self: *AgentConnection, health: @TypeOf(@import("modules/system_health.zig").collect())) !void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        try self.sendEnvelope("telemetry", try telemetryPayload(arena.allocator(), health));
+    fn sendTelemetry(self: *AgentConnection, health: system_health.Sample) !void {
+        try self.sendEnvelope("telemetry", TelemetryPayload{
+            .module = "system_health",
+            .data = .{
+                .cpu_percent = health.cpu_percent,
+                .mem_percent = health.mem_percent,
+                .disk_percent = health.disk_percent,
+                .load_average_1m = health.load_average_1m,
+                .load_average_5m = health.load_average_5m,
+                .load_average_15m = health.load_average_15m,
+            },
+        });
     }
 
     fn sendHeartbeat(self: *AgentConnection) !void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        try self.sendEnvelope("heartbeat", .{ .object = std.json.ObjectMap.init(arena.allocator()) });
+        try self.sendEnvelope("heartbeat", HeartbeatPayload{});
     }
 
     fn sendTaskResult(self: *AgentConnection, task_id: []const u8, command: []const u8, result: *task_executor.TaskExecution) !void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
         defer result.deinit(self.allocator);
-        try self.sendEnvelope("task_result", try taskResultPayload(arena.allocator(), task_id, command, result.*));
+        try self.sendEnvelope("task_result", TaskResultPayload{
+            .task_id = task_id,
+            .command = command,
+            .success = result.success,
+            .exit_code = result.exit_code,
+            .stdout = result.stdout,
+            .stderr = result.stderr,
+        });
     }
 
-    fn sendEnvelope(self: *AgentConnection, kind: []const u8, payload: std.json.Value) !void {
+    fn sendEnvelope(self: *AgentConnection, kind: []const u8, payload: anytype) !void {
         self.send_mutex.lock();
         defer self.send_mutex.unlock();
         var buffer: [4096]u8 = undefined;
         var timestamp_buffer: [32]u8 = undefined;
         const timestamp = try std.fmt.bufPrint(&timestamp_buffer, "{d}", .{std.time.timestamp()});
-        const envelope = protocol.Envelope{
-            .type = kind,
-            .version = "v1",
-            .agent_id = self.runtime.config.agent_id,
-            .session_id = self.session_id,
-            .timestamp = timestamp,
-            .seq = self.nextSeq(),
-            .payload = payload,
+        var writer = std.Io.Writer.fixed(&buffer);
+        var stringify: std.json.Stringify = .{
+            .writer = &writer,
+            .options = .{ .whitespace = .minified },
         };
-        const encoded = try protocol.encodeEnvelope(&buffer, envelope);
+
+        try stringify.beginObject();
+        try stringify.objectField("type");
+        try stringify.write(kind);
+        try stringify.objectField("version");
+        try stringify.write("v1");
+        try stringify.objectField("agent_id");
+        try stringify.write(self.runtime.config.agent_id);
+        try stringify.objectField("session_id");
+        try stringify.write(self.session_id);
+        try stringify.objectField("timestamp");
+        try stringify.write(timestamp);
+        try stringify.objectField("seq");
+        try stringify.write(self.nextSeq());
+        try stringify.objectField("payload");
+        try stringify.write(payload);
+        try stringify.endObject();
+        const encoded = writer.buffered();
         try self.client.writeText(encoded);
     }
 
@@ -180,59 +214,49 @@ fn stringOrDefault(value: ?std.json.Value, default_value: []const u8) []const u8
     return default_value;
 }
 
-fn helloPayload(allocator: std.mem.Allocator, host: host_info.Sample) !std.json.Value {
-    var object = std.json.ObjectMap.init(allocator);
-    try object.put("hostname", .{ .string = host.hostname });
-    try object.put("platform", .{ .string = host.platform });
-    try object.put("arch", .{ .string = host.arch });
-    try object.put("kernel", .{ .string = host.kernel });
-    try object.put("agent_version", .{ .string = host.agent_version });
-    return .{ .object = object };
-}
+const HelloPayload = struct {
+    hostname: []const u8,
+    platform: []const u8,
+    arch: []const u8,
+    kernel: []const u8,
+    agent_version: []const u8,
+};
 
-fn authPayload(allocator: std.mem.Allocator, token: []const u8) !std.json.Value {
-    var object = std.json.ObjectMap.init(allocator);
-    try object.put("token", .{ .string = token });
-    return .{ .object = object };
-}
+const AuthPayload = struct {
+    token: []const u8,
+};
 
-fn capabilitiesPayload(allocator: std.mem.Allocator, defs: []const modules.ModuleDefinition) !std.json.Value {
-    var modules_array = std.array_list.Managed(std.json.Value).init(allocator);
-    for (defs) |definition| {
-        var object = std.json.ObjectMap.init(allocator);
-        try object.put("name", .{ .string = definition.name });
-        try object.put("version", .{ .string = definition.version });
-        try object.put("enabled", .{ .bool = definition.enabled_by_default });
-        try modules_array.append(.{ .object = object });
-    }
+const CapabilityPayload = struct {
+    name: []const u8,
+    version: []const u8,
+    enabled: bool,
+};
 
-    var payload = std.json.ObjectMap.init(allocator);
-    try payload.put("modules", .{ .array = modules_array });
-    return .{ .object = payload };
-}
+const CapabilitiesPayload = struct {
+    modules: []const CapabilityPayload,
+};
 
-fn telemetryPayload(allocator: std.mem.Allocator, health: @TypeOf(@import("modules/system_health.zig").collect())) !std.json.Value {
-    var data = std.json.ObjectMap.init(allocator);
-    try data.put("cpu_percent", .{ .float = health.cpu_percent });
-    try data.put("mem_percent", .{ .float = health.mem_percent });
-    try data.put("disk_percent", .{ .float = health.disk_percent });
-    try data.put("load_average_1m", .{ .float = health.load_average_1m });
-    try data.put("load_average_5m", .{ .float = health.load_average_5m });
-    try data.put("load_average_15m", .{ .float = health.load_average_15m });
+const TelemetryData = struct {
+    cpu_percent: f64,
+    mem_percent: f64,
+    disk_percent: f64,
+    load_average_1m: f64,
+    load_average_5m: f64,
+    load_average_15m: f64,
+};
 
-    var payload = std.json.ObjectMap.init(allocator);
-    try payload.put("module", .{ .string = "system_health" });
-    try payload.put("data", .{ .object = data });
-    return .{ .object = payload };
-}
+const TelemetryPayload = struct {
+    module: []const u8,
+    data: TelemetryData,
+};
 
-fn taskResultPayload(allocator: std.mem.Allocator, task_id: []const u8, command: []const u8, result: task_executor.TaskExecution) !std.json.Value {
-    var payload = std.json.ObjectMap.init(allocator);
-    try payload.put("task_id", .{ .string = task_id });
-    try payload.put("command", .{ .string = command });
-    try payload.put("success", .{ .bool = result.success });
-    try payload.put("exit_code", .{ .integer = result.exit_code });
-    try payload.put("stdout", .{ .string = result.stdout });
-    try payload.put("stderr", .{ .string = result.stderr });
-    return .{ .object = payload };
-}
+const HeartbeatPayload = struct {};
+
+const TaskResultPayload = struct {
+    task_id: []const u8,
+    command: []const u8,
+    success: bool,
+    exit_code: i32,
+    stdout: []const u8,
+    stderr: []const u8,
+};
