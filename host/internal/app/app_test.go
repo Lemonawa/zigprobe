@@ -575,7 +575,7 @@ func TestTaskSchedulerDispatchesScheduledTask(t *testing.T) {
 		"timeout_sec": 15,
 	})
 	taskID := int64(task["id"].(float64))
-	app.runTaskScheduler()
+	runScheduledTasks(app)
 
 	_ = agentConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	var dispatch map[string]any
@@ -651,7 +651,7 @@ func TestTaskSchedulerSkipsManualAndInvalidSchedules(t *testing.T) {
 	invalidID := int64(invalid["id"].(float64))
 	validID := int64(valid["id"].(float64))
 
-	app.runTaskScheduler()
+	runScheduledTasks(app)
 
 	var manualScheduledRuns, invalidScheduledRuns, validScheduledRuns int
 	if err := app.db.QueryRow(`SELECT COUNT(*) FROM task_runs WHERE task_id = ?`, manualID).Scan(&manualScheduledRuns); err != nil {
@@ -681,7 +681,7 @@ func TestTaskSchedulerSkipsManualAndInvalidSchedules(t *testing.T) {
 		t.Fatalf("expected latest valid task row to be scheduled, got %s", status)
 	}
 
-	app.runTaskScheduler()
+	runScheduledTasks(app)
 	if err := app.db.QueryRow(`SELECT COUNT(*) FROM task_runs WHERE task_id = ?`, validID).Scan(&validScheduledRuns); err != nil {
 		t.Fatalf("valid task recount failed: %v", err)
 	}

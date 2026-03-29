@@ -1302,7 +1302,7 @@ func (a *App) ensureAlertRuleWebhookColumn(ctx context.Context) error {
 }
 
 func (a *App) startBackgroundLoops() {
-	a.backgroundWG.Add(3)
+	a.backgroundWG.Add(4)
 	go func() {
 		defer a.backgroundWG.Done()
 		startMonitorScheduler(a)
@@ -1313,16 +1313,11 @@ func (a *App) startBackgroundLoops() {
 	}()
 	go func() {
 		defer a.backgroundWG.Done()
-		ticker := time.NewTicker(1 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-a.backgroundCtx.Done():
-				return
-			case <-ticker.C:
-				a.runTaskScheduler()
-			}
-		}
+		startTaskScheduler(a)
+	}()
+	go func() {
+		defer a.backgroundWG.Done()
+		startMetricAggregator(a)
 	}()
 }
 
@@ -1334,70 +1329,6 @@ func (a *App) activeAgents() []string {
 		agents = append(agents, id)
 	}
 	return agents
-}
-
-func (a *App) runTaskScheduler() {
-	type scheduledTask struct {
-		id         int64
-		agentID    string
-		command    string
-		schedule   string
-		timeoutSec int64
-	}
-	rows, err := a.db.Query(`SELECT id, agent_id, command, schedule, timeout_sec FROM tasks WHERE schedule != '' ORDER BY id`)
-	if err != nil {
-		return
-	}
-	var tasks []scheduledTask
-	for rows.Next() {
-		var task scheduledTask
-		if err := rows.Scan(&task.id, &task.agentID, &task.command, &task.schedule, &task.timeoutSec); err != nil {
-			continue
-		}
-		tasks = append(tasks, task)
-	}
-	_ = rows.Close()
-
-	for _, task := range tasks {
-		interval := parseTaskSchedule(task.schedule)
-		if interval <= 0 {
-			continue
-		}
-		var startedAt string
-		_ = a.db.QueryRow(`SELECT started_at FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1`, task.id).Scan(&startedAt)
-		if startedAt != "" {
-			lastStarted, err := time.Parse(time.RFC3339, startedAt)
-			if err == nil && time.Since(lastStarted) < interval {
-				continue
-			}
-		}
-		_, _ = a.db.Exec(`INSERT INTO task_runs(task_id, agent_id, status, command, started_at, duration, output) VALUES(?, ?, ?, ?, ?, ?, ?)`,
-			task.id, task.agentID, "scheduled", task.command, nowUTC(), "0 ms", "scheduled by background runner")
-		a.dispatchTask(task.agentID, task.id, task.command, task.timeoutSec)
-		_ = a.recordEvent(task.agentID, "task_scheduled", "background task dispatch")
-	}
-}
-
-func parseTaskSchedule(schedule string) time.Duration {
-	schedule = strings.TrimSpace(schedule)
-	if schedule == "" {
-		return 0
-	}
-	if strings.HasPrefix(schedule, "every:") {
-		d, err := time.ParseDuration(strings.TrimPrefix(schedule, "every:"))
-		if err == nil {
-			return d
-		}
-		return 0
-	}
-	fields := strings.Fields(schedule)
-	if len(fields) == 5 && strings.HasPrefix(fields[0], "*/") {
-		minutes, err := strconv.Atoi(strings.TrimPrefix(fields[0], "*/"))
-		if err == nil && minutes > 0 {
-			return time.Duration(minutes) * time.Minute
-		}
-	}
-	return 0
 }
 
 func parseMonitorSchedule(schedule string) time.Duration {
