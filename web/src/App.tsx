@@ -3,8 +3,7 @@ import { Terminal } from 'xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import 'xterm/css/xterm.css'
 import './App.css'
-import { cloneMockSnapshot } from './data/mock'
-import { SnapshotClient } from './data/api'
+import { SnapshotClient, createEmptySnapshot, AuthError } from './data/api'
 import type {
   AppStatus,
   ConsoleSnapshot,
@@ -27,6 +26,7 @@ export interface ControlPlaneClient {
   subscribe(listener: ((event: { type: string; payload: Record<string, unknown> }) => void) | { onEvent: (event: { type: string; payload: Record<string, unknown> }) => void; onStatus?: (state: LiveConnectionState) => void }): (() => void) | null
   createMonitor(input: MonitorCreateInput): Promise<MonitorTarget | null>
   createTask(input: TaskCreateInput): Promise<TaskItem | null>
+  login?(username: string, password: string): Promise<boolean>
   logout?: () => Promise<boolean>
   openTerminalSession?(input: { agentId: string; tty?: string }): Promise<TerminalSession | null>
   closeTerminalSession?(id: string): Promise<TerminalSession | null>
@@ -51,7 +51,7 @@ interface AppProps {
 
 function App({ apiClient }: AppProps) {
   const client = useMemo(() => apiClient ?? new SnapshotClient(), [apiClient])
-  const [snapshot, setSnapshot] = useState<ConsoleSnapshot>(() => cloneMockSnapshot())
+  const [snapshot, setSnapshot] = useState<ConsoleSnapshot>(() => createEmptySnapshot())
   const [route, setRoute] = useState<RouteKey>(resolveRoute())
   const [loading, setLoading] = useState(true)
   const [status, setStatus] = useState<AppStatus>(() => ({
@@ -59,17 +59,23 @@ function App({ apiClient }: AppProps) {
     lastEvent: 'boot',
     lastUpdatedAt: new Date().toISOString(),
   }))
-  const [sessionState, setSessionState] = useState<'signed-in' | 'signed-out'>('signed-in')
+  const [sessionState, setSessionState] = useState<'loading' | 'signed-in' | 'signed-out'>('loading')
   const snapshotRef = useRef(snapshot)
   const syncSnapshot = async () => {
-    setLoading(true)
-    const data = await client.refreshWithLiveFallback(snapshotRef.current)
-    setSnapshot(data)
-    setLoading(false)
-    setStatus((current) => ({
-      ...current,
-      lastUpdatedAt: data.updatedAt,
-    }))
+    try {
+      setLoading(true)
+      const data = await client.refreshWithLiveFallback(snapshotRef.current)
+      setSnapshot(data)
+      setLoading(false)
+      setStatus((current) => ({
+        ...current,
+        lastUpdatedAt: data.updatedAt,
+      }))
+    } catch (e) {
+      if (e instanceof AuthError) {
+        setSessionState('signed-out')
+      }
+    }
   }
 
   useEffect(() => {
@@ -85,7 +91,7 @@ function App({ apiClient }: AppProps) {
 
   useEffect(() => {
     if (sessionState === 'signed-out') {
-      setSnapshot(cloneMockSnapshot())
+      setSnapshot(createEmptySnapshot())
       setLoading(false)
       setStatus({
         connection: 'offline',
@@ -103,11 +109,16 @@ function App({ apiClient }: AppProps) {
         const data = await client.load()
         if (mounted) {
           setSnapshot(data)
+          setSessionState('signed-in')
           setStatus((current) => ({
             ...current,
             connection: current.connection === 'idle' ? 'offline' : current.connection,
             lastUpdatedAt: data.updatedAt,
           }))
+        }
+      } catch (e) {
+        if (e instanceof AuthError && mounted) {
+          setSessionState('signed-out')
         }
       } finally {
         if (mounted) setLoading(false)
@@ -118,8 +129,14 @@ function App({ apiClient }: AppProps) {
 
     const interval = window.setInterval(async () => {
       if (!mounted) return
-      const data = await client.refreshWithLiveFallback(snapshotRef.current)
-      if (mounted) setSnapshot(data)
+      try {
+        const data = await client.refreshWithLiveFallback(snapshotRef.current)
+        if (mounted) setSnapshot(data)
+      } catch (e) {
+        if (e instanceof AuthError && mounted) {
+          setSessionState('signed-out')
+        }
+      }
     }, 15_000)
 
     return () => {
@@ -129,7 +146,7 @@ function App({ apiClient }: AppProps) {
   }, [client, sessionState])
 
   useEffect(() => {
-    if (sessionState === 'signed-out') return
+    if (sessionState !== 'signed-in') return
 
     const unsubscribe = client.subscribe({
       onEvent: (event) => {
@@ -143,7 +160,7 @@ function App({ apiClient }: AppProps) {
           }))
         })
 
-        void client.refreshWithLiveFallback(snapshotRef.current).then((data) => {
+        client.refreshWithLiveFallback(snapshotRef.current).then((data) => {
           startTransition(() => {
             setSnapshot(data)
             setLoading(false)
@@ -152,6 +169,10 @@ function App({ apiClient }: AppProps) {
               lastUpdatedAt: data.updatedAt,
             }))
           })
+        }).catch((e) => {
+           if (e instanceof AuthError) {
+             setSessionState('signed-out')
+           }
         })
       },
       onStatus: (connection) => {
@@ -171,13 +192,21 @@ function App({ apiClient }: AppProps) {
     const ok = await client.logout?.()
     if (ok === false) return false
     setSessionState('signed-out')
-    setSnapshot(cloneMockSnapshot())
+    setSnapshot(createEmptySnapshot())
     setStatus({
       connection: 'offline',
       lastEvent: 'logout',
       lastUpdatedAt: new Date().toISOString(),
     })
     return true
+  }
+
+  if (sessionState === 'loading') {
+    return <div className="app-shell" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100vh', color: '#888' }}>Starting ZigProbe Console...</div>
+  }
+
+  if (sessionState === 'signed-out') {
+    return <LoginView client={client} onLoginSuccess={() => setSessionState('signed-in')} />
   }
 
   const activeLabel = routeLabel(route)
@@ -211,7 +240,7 @@ function App({ apiClient }: AppProps) {
             <p className="panel-copy">
               {snapshot.settings.apiMode === 'live'
                 ? `Connected to host API with ${snapshot.users.length} loaded console users.`
-                : `Mock mode active until backend is online. ${snapshot.users.length} console users are loaded locally.`}
+                : `Offline mode active. The host API is currently unreachable.`}
             </p>
             <div className="footer-grid">
               <div>
@@ -982,7 +1011,7 @@ function SettingsView({
               <strong>admin · operator · viewer</strong>
             </div>
           </div>
-          <p className="panel-copy">{snapshot.settings.apiMode === 'live' ? 'Host-backed auth and user registry are live.' : 'Mock auth and local users are shown until the host API is reachable.'}</p>
+          <p className="panel-copy">{snapshot.settings.apiMode === 'live' ? 'Host-backed auth and user registry are live.' : 'Offline fallback data is shown since the host API is unreachable.'}</p>
         </Panel>
         <Panel title="Console users">
           <p className="panel-copy">Loaded from `/api/users` and kept in sync with the host registry.</p>
@@ -1032,4 +1061,58 @@ function navHint(route: RouteKey): string {
   }
 }
 
+function LoginView({ client, onLoginSuccess }: { client: ControlPlaneClient; onLoginSuccess: () => void }) {
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const handleLogin = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!client.login) return
+    setLoading(true)
+    setError(null)
+    try {
+      const success = await client.login(username, password)
+      if (success) {
+        onLoginSuccess()
+      } else {
+        setError('Invalid username or password')
+      }
+    } catch {
+      setError('Connection failed. Is the host running?')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh', background: 'var(--background)', color: 'var(--text-primary)' }}>
+      <div style={{ width: '100%', maxWidth: '380px' }}>
+        <Panel title="ZigProbe Login">
+          <form className="composer" onSubmit={handleLogin} style={{ borderTop: 'none', padding: '0', background: 'transparent' }}>
+            <div className="composer__grid" style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '16px' }}>
+              <label className="field">
+                <span>Username</span>
+                <input autoFocus value={username} onChange={(e) => setUsername(e.target.value)} disabled={loading} required />
+              </label>
+              <label className="field">
+                <span>Password</span>
+                <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} disabled={loading} required />
+              </label>
+              {error && <p style={{ color: 'var(--critical-color)', fontSize: '13px', margin: 0 }}>{error}</p>}
+            </div>
+            <div className="composer__footer" style={{ borderTop: '1px solid var(--border-color)' }}>
+              <button className="primary-button" type="submit" disabled={loading || !username || !password} style={{ width: '100%', justifyContent: 'center' }}>
+                {loading ? 'Authenticating...' : 'Sign In'}
+              </button>
+            </div>
+          </form>
+        </Panel>
+      </div>
+    </div>
+  )
+}
+
 export default App
+

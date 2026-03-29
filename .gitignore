@@ -7,3 +7,4 @@ agent/zig-out/
 *.db-wal
 build/
 host/zigprobe-host
+host/cmd/zigprobe-host/dist/

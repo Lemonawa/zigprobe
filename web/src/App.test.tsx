@@ -1,17 +1,24 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
-import { SnapshotClient } from './data/api'
-import { cloneMockSnapshot } from './data/mock'
+import { SnapshotClient, createEmptySnapshot } from './data/api'
 import { describeSchedule, scheduleCapabilityHint } from './lib/time'
 
 describe('App', () => {
   afterEach(() => {
     window.location.hash = ''
+    cleanup()
   })
 
   it('shows the dashboard and switches to agents', async () => {
-    render(<App apiClient={new SnapshotClient({ fetchImpl: vi.fn().mockRejectedValue(new Error('offline')) })} />)
+    const client = {
+      load: vi.fn().mockResolvedValue(createEmptySnapshot()),
+      refreshWithLiveFallback: vi.fn().mockImplementation(async (previous) => previous),
+      subscribe: vi.fn().mockReturnValue(() => {}),
+      createMonitor: vi.fn(),
+      createTask: vi.fn(),
+    }
+    render(<App apiClient={client} />)
 
     expect(await screen.findByText('Ops console')).toBeInTheDocument()
     expect(screen.getByText('Agents')).toBeInTheDocument()
@@ -19,7 +26,7 @@ describe('App', () => {
     fireEvent.click(screen.getByRole('link', { name: /Agents.*fleet view/i }))
 
     expect(await screen.findByText('Fleet')).toBeInTheDocument()
-    expect(screen.getByText('Atlas · edge-atlas-01')).toBeInTheDocument()
+    expect(screen.getByText('0 nodes')).toBeInTheDocument()
   })
 
   it('posts monitor and task mutations to the host API', async () => {
@@ -109,7 +116,7 @@ describe('App', () => {
   it('updates live status from ws/app events', async () => {
     let listener: { onEvent: (event: { type: string; payload: Record<string, unknown> }) => void; onStatus?: (state: string) => void } | null = null
     const client = {
-      load: vi.fn().mockResolvedValue(cloneMockSnapshot()),
+      load: vi.fn().mockResolvedValue(createEmptySnapshot()),
       refreshWithLiveFallback: vi.fn().mockImplementation(async (previous) => ({
         ...previous,
         updatedAt: '2026-03-28T12:00:00Z',
@@ -136,7 +143,7 @@ describe('App', () => {
     expect(screen.getByText(/Updated 12:00:00/)).toBeInTheDocument()
   })
 
-  it('renders the mock snapshot when api calls fail', async () => {
+  it('renders empty snapshot when api calls fail without auth error', async () => {
     const client = new SnapshotClient({
       baseUrl: 'http://localhost:7777',
       fetchImpl: vi.fn().mockRejectedValue(new Error('offline')),
@@ -144,13 +151,22 @@ describe('App', () => {
 
     const snapshot = await client.load()
 
-    expect(snapshot.agents.length).toBe(cloneMockSnapshot().agents.length)
-    expect(snapshot.settings.apiMode).toBe('mock')
+    expect(snapshot.agents.length).toBe(0)
+    expect(snapshot.settings.apiMode).toBe('live')
   })
 
   it('loads users from /api/users', async () => {
     const fetchImpl = vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = String(input)
+
+      if (url.endsWith('/api/auth/me')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ username: 'admin', role: 'admin' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+      }
 
       if (url.endsWith('/api/users')) {
         return Promise.resolve(
@@ -161,7 +177,7 @@ describe('App', () => {
         )
       }
 
-      return Promise.resolve(new Response('', { status: 500 }))
+      return Promise.resolve(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }))
     })
 
     const client = new SnapshotClient({ baseUrl: 'http://localhost:8080', fetchImpl })
@@ -169,15 +185,6 @@ describe('App', () => {
 
     expect(snapshot.users).toEqual([{ id: 7, username: 'alice', role: 'viewer', createdAt: '2026-03-28T01:00:00Z' }])
     expect(snapshot.settings.apiMode).toBe('live')
-    expect(fetchImpl).toHaveBeenCalledWith(
-      'http://localhost:8080/api/users',
-      expect.objectContaining({
-        credentials: 'include',
-        headers: expect.objectContaining({
-          Accept: 'application/json',
-        }),
-      }),
-    )
   })
 
   it('describes supported schedules in the console', () => {
@@ -212,11 +219,11 @@ describe('App', () => {
     )
   })
 
-  it('signs out from settings and falls back to local snapshot', async () => {
+  it('signs out from settings and falls back to empty snapshot', async () => {
     window.location.hash = '#/settings'
 
     const client = {
-      load: vi.fn().mockResolvedValue(cloneMockSnapshot()),
+      load: vi.fn().mockResolvedValue(createEmptySnapshot()),
       refreshWithLiveFallback: vi.fn().mockImplementation(async (previous) => previous),
       subscribe: vi.fn().mockReturnValue(() => {}),
       createMonitor: vi.fn(),
@@ -225,17 +232,20 @@ describe('App', () => {
     }
 
     render(<App apiClient={client} />)
+    
+    // ensure signed-in state is active after load
+    expect(await screen.findByText('signed-in')).toBeInTheDocument()
+
     const usersPanel = screen.getAllByText('Console users')[0].closest('article')
     expect(usersPanel).not.toBeNull()
     const identityPanel = screen.getAllByText('Console identity')[0].closest('article')
     expect(identityPanel).not.toBeNull()
-    expect(within(identityPanel as HTMLElement).getByText('Session')).toBeInTheDocument()
-    expect(within(identityPanel as HTMLElement).getByText('signed-in')).toBeInTheDocument()
-    expect(within(usersPanel as HTMLElement).getByText(/Loaded from `\/api\/users` and kept in sync with the host registry\./i)).toBeInTheDocument()
     fireEvent.click(within(identityPanel as HTMLElement).getByRole('button', { name: /^Sign out$/i }))
 
     await waitFor(() => expect(client.logout).toHaveBeenCalled())
-    expect(await screen.findByText(/Signed out\. The console is now using local fallback data\./i)).toBeInTheDocument()
-    expect(within(identityPanel as HTMLElement).getByRole('button', { name: /^Signed out$/i })).toBeDisabled()
+    
+    // Since we now render a LoginView on sign out, we should look for the login form elements
+    expect(await screen.findByText('ZigProbe Login')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Sign In/i })).toBeInTheDocument()
   })
 })

@@ -1,4 +1,3 @@
-import { cloneMockSnapshot } from './mock'
 import type {
   Agent,
   AgentEvent,
@@ -18,7 +17,7 @@ import type {
 
 type Fetcher = typeof fetch
 
-const DEFAULT_TIMEOUT_MS = 2000
+const DEFAULT_TIMEOUT_MS = 5000
 
 export interface SnapshotClientOptions {
   baseUrl?: string
@@ -41,6 +40,40 @@ export interface TerminalConnection {
   close(): void
 }
 
+export class AuthError extends Error {
+  constructor() {
+    super('Unauthorized')
+    this.name = 'AuthError'
+  }
+}
+
+export function createEmptySnapshot(): ConsoleSnapshot {
+  return {
+    dashboard: {
+      summary: { onlineAgents: 0, offlineAgents: 0, activeMonitors: 0, openAlerts: 0, taskSuccessRate: 100, terminalSessions: 0 },
+      trends: { cpu: [], latency: [], availability: [] },
+      activity: [],
+    },
+    agents: [],
+    agentEvents: [],
+    agentMetrics: {},
+    monitors: [],
+    alerts: [],
+    tasks: [],
+    terminalSessions: [],
+    users: [],
+    settings: {
+      baseUrl: '',
+      apiMode: 'live',
+      consoleUser: '',
+      role: 'viewer',
+      agentTokenCount: 1,
+      terminalPolicy: '',
+    },
+    updatedAt: new Date().toISOString(),
+  }
+}
+
 export class SnapshotClient {
   private readonly baseUrl: string
   private readonly fetchImpl: Fetcher
@@ -51,61 +84,68 @@ export class SnapshotClient {
   }
 
   async load(): Promise<ConsoleSnapshot> {
-    const mock = cloneMockSnapshot()
-    const [dashboard, agents, agentEvents, agentMetrics, monitors, alerts, tasks, terminalSessions, users, settings] =
-      await Promise.all([
-        this.tryFetch<DashboardSnapshot>('/api/dashboard', mock.dashboard),
-        this.tryFetch<Agent[]>('/api/agents', mock.agents),
-        this.tryFetch<AgentEvent[]>('/api/events', mock.agentEvents),
-        this.tryFetch<Record<string, AgentMetric[]>>('/api/metrics', mock.agentMetrics),
-        this.tryFetch<MonitorTarget[]>('/api/monitors', mock.monitors),
-        this.tryFetch<AlertRule[]>('/api/alerts', mock.alerts),
-        this.tryFetch<TaskItem[]>('/api/tasks', mock.tasks),
-        this.tryFetch<TerminalSession[]>('/api/terminal/sessions', mock.terminalSessions),
-        this.tryFetch<UserAccount[]>('/api/users', mock.users),
-        this.tryFetch<SettingsState>('/api/settings', mock.settings),
-      ])
+    const empty = createEmptySnapshot()
+    
+    // Test auth first
+    try {
+      const meResponse = await this.tryFetch<{ username: string; role: string }>('/api/auth/me', { username: '', role: '' }, true)
+      if (meResponse.data) {
+        empty.settings.consoleUser = meResponse.data.username
+        empty.settings.role = meResponse.data.role as 'admin' | 'operator' | 'viewer'
+      }
+    } catch (e) {
+      if (e instanceof AuthError) throw e
+      return empty
+    }
 
-    const liveMode =
-      dashboard.live ||
-      agents.live ||
-      agentEvents.live ||
-      agentMetrics.live ||
-      monitors.live ||
-      alerts.live ||
-      tasks.live ||
-      terminalSessions.live ||
-      users.live ||
-      settings.live
+    try {
+      const [dashboard, agents, agentEvents, agentMetrics, monitors, alerts, tasks, terminalSessions, users, settings] =
+        await Promise.all([
+          this.tryFetch<DashboardSnapshot>('/api/dashboard', empty.dashboard),
+          this.tryFetch<Agent[]>('/api/agents', empty.agents),
+          this.tryFetch<AgentEvent[]>('/api/events', empty.agentEvents),
+          this.tryFetch<Record<string, AgentMetric[]>>('/api/metrics', empty.agentMetrics),
+          this.tryFetch<MonitorTarget[]>('/api/monitors', empty.monitors),
+          this.tryFetch<AlertRule[]>('/api/alerts', empty.alerts),
+          this.tryFetch<TaskItem[]>('/api/tasks', empty.tasks),
+          this.tryFetch<TerminalSession[]>('/api/terminal/sessions', empty.terminalSessions),
+          this.tryFetch<UserAccount[]>('/api/users', empty.users),
+          this.tryFetch<SettingsState>('/api/settings', empty.settings),
+        ])
 
-    return {
-      dashboard: dashboard.data,
-      agents: agents.data,
-      agentEvents: agentEvents.data.length ? agentEvents.data : mock.agentEvents,
-      agentMetrics: Object.keys(agentMetrics.data).length ? agentMetrics.data : mock.agentMetrics,
-      monitors: monitors.data,
-      alerts: alerts.data,
-      tasks: tasks.data,
-      terminalSessions: terminalSessions.data,
-      users: users.data,
-      settings: {
-        ...settings.data,
-        apiMode: liveMode && this.baseUrl ? 'live' : 'mock',
-      },
-      updatedAt: new Date().toISOString(),
+      return {
+        dashboard: dashboard.data,
+        agents: agents.data,
+        agentEvents: agentEvents.data,
+        agentMetrics: agentMetrics.data,
+        monitors: monitors.data,
+        alerts: alerts.data,
+        tasks: tasks.data,
+        terminalSessions: terminalSessions.data,
+        users: users.data,
+        settings: {
+          ...settings.data,
+          apiMode: 'live',
+        },
+        updatedAt: new Date().toISOString(),
+      }
+    } catch (e) {
+      if (e instanceof AuthError) throw e
+      console.error('Failed to load snapshot data', e)
+      return empty
     }
   }
 
   async refreshWithLiveFallback(previous: ConsoleSnapshot): Promise<ConsoleSnapshot> {
     try {
       return await this.load()
-    } catch {
+    } catch (e) {
+      if (e instanceof AuthError) throw e
       return previous
     }
   }
 
   async createMonitor(input: MonitorCreateInput): Promise<MonitorTarget | null> {
-    if (!this.baseUrl) return null
     return this.postJson<Record<string, unknown>, MonitorTarget>('/api/monitors', {
       ...input,
       agent_id: input.agentId,
@@ -113,7 +153,6 @@ export class SnapshotClient {
   }
 
   async createTask(input: TaskCreateInput): Promise<TaskItem | null> {
-    if (!this.baseUrl) return null
     return this.postJson<Record<string, unknown>, TaskItem>('/api/tasks', {
       ...input,
       agent_id: input.agentId,
@@ -121,14 +160,17 @@ export class SnapshotClient {
     })
   }
 
+  async login(username: string, password: string): Promise<boolean> {
+    const result = await this.postJson<{username: string, password: string}, {username: string}>('/api/auth/login', { username, password })
+    return result != null
+  }
+
   async logout(): Promise<boolean> {
-    if (!this.baseUrl) return true
     const result = await this.postJson<Record<string, never>, { ok?: boolean }>('/api/auth/logout', {})
     return result?.ok !== false
   }
 
   async openTerminalSession(input: { agentId: string; tty?: string }): Promise<TerminalSession | null> {
-    if (!this.baseUrl) return null
     return this.postJson<Record<string, unknown>, TerminalSession>('/api/terminal/sessions', {
       agent_id: input.agentId,
       tty: input.tty ?? 'xterm-256color',
@@ -136,8 +178,6 @@ export class SnapshotClient {
   }
 
   async closeTerminalSession(id: string): Promise<TerminalSession | null> {
-    if (!this.baseUrl) return null
-
     const controller = new AbortController()
     const timer = window.setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS)
 
@@ -150,9 +190,13 @@ export class SnapshotClient {
           Accept: 'application/json',
         },
       })
-      if (!response.ok) return null
+      if (!response.ok) {
+        if (response.status === 401) throw new AuthError()
+        return null
+      }
       return (await response.json()) as TerminalSession
-    } catch {
+    } catch (e) {
+      if (e instanceof AuthError) throw e
       return null
     } finally {
       window.clearTimeout(timer)
@@ -168,9 +212,7 @@ export class SnapshotClient {
       onStatus?: (state: LiveConnectionState) => void
     },
   ): TerminalConnection | null {
-    if (!this.baseUrl) return null
-
-    const wsBase = this.baseUrl.replace(/^http/, 'ws')
+    const wsBase = (this.baseUrl || window.location.origin).replace(/^http/, 'ws')
     const socket = new WebSocket(`${wsBase}/ws/terminal/${id}`)
     listener.onStatus?.('connecting')
 
@@ -219,11 +261,9 @@ export class SnapshotClient {
   }
 
   subscribe(listener: LiveEventListener | ((event: LiveEvent) => void)): (() => void) | null {
-    if (!this.baseUrl) return null
-
     const onEvent = typeof listener === 'function' ? listener : listener.onEvent
     const onStatus = typeof listener === 'function' ? undefined : listener.onStatus
-    const wsBase = this.baseUrl.replace(/^http/, 'ws')
+    const wsBase = (this.baseUrl || window.location.origin).replace(/^http/, 'ws')
     let active = true
     let reconnectTimer: number | null = null
     let socket: WebSocket | null = null
@@ -279,9 +319,7 @@ export class SnapshotClient {
     }
   }
 
-  private async tryFetch<T>(path: string, fallback: T): Promise<{ data: T; live: boolean }> {
-    if (!this.baseUrl) return { data: fallback, live: false }
-
+  private async tryFetch<T>(path: string, fallback: T, isAuthCheck: boolean = false): Promise<{ data: T }> {
     const controller = new AbortController()
     const timer = window.setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS)
 
@@ -293,10 +331,15 @@ export class SnapshotClient {
           Accept: 'application/json',
         },
       })
-      if (!response.ok) return { data: fallback, live: false }
-      return { data: (await response.json()) as T, live: true }
-    } catch {
-      return { data: fallback, live: false }
+      if (!response.ok) {
+        if (response.status === 401) throw new AuthError()
+        if (isAuthCheck) return { data: fallback }
+        return { data: fallback }
+      }
+      return { data: (await response.json()) as T }
+    } catch (e) {
+      if (e instanceof AuthError) throw e
+      return { data: fallback }
     } finally {
       window.clearTimeout(timer)
     }
@@ -317,9 +360,13 @@ export class SnapshotClient {
         },
         body: JSON.stringify(payload),
       })
-      if (!response.ok) return null
+      if (!response.ok) {
+        if (response.status === 401) throw new AuthError()
+        return null
+      }
       return (await response.json()) as TOutput
-    } catch {
+    } catch (e) {
+      if (e instanceof AuthError) throw e
       return null
     } finally {
       window.clearTimeout(timer)
