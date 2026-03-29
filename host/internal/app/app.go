@@ -269,9 +269,40 @@ func (a *App) handleDashboard(w http.ResponseWriter, _ *http.Request, _ userSess
 			"terminalSessions": activeTerminals,
 		},
 		"trends": map[string]any{
-			"cpu":          trendSeries(12, 18, 22, 19, 24, 20),
-			"latency":      trendSeries(120, 135, 128, 118, 126, 114),
-			"availability": trendSeries(100, 99, 100, 100, 99, 100),
+			"cpu": a.realTrendSeries(`
+				SELECT label, value FROM (
+					SELECT strftime('%H:%M', bucket_minute) AS label,
+					CAST(AVG(json_extract(data_json, '$.cpu_used')) AS INTEGER) AS value,
+					MAX(bucket_minute) as ts
+					FROM metric_history
+					WHERE module_name = 'system_health'
+					GROUP BY strftime('%H:%M', bucket_minute)
+					ORDER BY ts DESC
+					LIMIT 6
+				) ORDER BY ts ASC
+			`, []int{0, 0, 0, 0, 0, 0}),
+			"latency": a.realTrendSeries(`
+				SELECT label, value FROM (
+					SELECT strftime('%H:%M', checked_at) AS label,
+					CAST(AVG(latency_ms) AS INTEGER) AS value,
+					MAX(checked_at) as ts
+					FROM monitor_results_history
+					GROUP BY strftime('%H:%M', checked_at)
+					ORDER BY ts DESC
+					LIMIT 6
+				) ORDER BY ts ASC
+			`, []int{0, 0, 0, 0, 0, 0}),
+			"availability": a.realTrendSeries(`
+				SELECT label, value FROM (
+					SELECT strftime('%H:%M', checked_at) AS label,
+					CAST(SUM(CASE WHEN status IN ('healthy', 'success') THEN 1 ELSE 0 END) * 100.0 / COUNT(*) AS INTEGER) AS value,
+					MAX(checked_at) as ts
+					FROM monitor_results_history
+					GROUP BY strftime('%H:%M', checked_at)
+					ORDER BY ts DESC
+					LIMIT 6
+				) ORDER BY ts ASC
+			`, []int{0, 0, 0, 0, 0, 0}),
 		},
 		"activity": a.listEvents(8),
 	})
@@ -1551,6 +1582,30 @@ func trendSeries(values ...int) []map[string]any {
 	out := make([]map[string]any, 0, len(values))
 	for i, value := range values {
 		out = append(out, map[string]any{"label": string(rune('A' + i)), "value": value})
+	}
+	return out
+}
+
+func (a *App) realTrendSeries(query string, fallback []int) []map[string]any {
+	rows, err := a.db.Query(query)
+	if err != nil {
+		log.Printf("realTrendSeries query error: %v", err)
+		return trendSeries(fallback...)
+	}
+	defer rows.Close()
+
+	var out []map[string]any
+	for rows.Next() {
+		var label string
+		var value int
+		if err := rows.Scan(&label, &value); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{"label": label, "value": value})
+	}
+
+	if len(out) == 0 {
+		return trendSeries(fallback...)
 	}
 	return out
 }
