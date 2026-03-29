@@ -12,7 +12,7 @@ permissions:
 jobs:
   build-agent:
     name: Build Zig Agent
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         include:
@@ -47,7 +47,7 @@ jobs:
 
   build-host-docker:
     name: Build and Push Docker Image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       
@@ -82,7 +82,7 @@ jobs:
   release:
     name: Create GitHub Release
     needs: [build-agent]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
