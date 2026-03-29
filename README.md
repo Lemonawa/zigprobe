@@ -18,6 +18,32 @@ The system is organized into three primary components:
 - **Alerting & Dispatch**: Built-in alert rules, triggering mechanics, and delivery systems for incidents.
 - **SQLite Persistence**: Self-contained, single-file database for easy deployment of the host.
 
+## Build & Deployment
+
+The web console is fully embedded inside the Go Host via `go:embed`. This allows deploying the entire control plane as a single binary.
+
+**Building:**
+Use the top-level Makefile to build the project. The output binaries are placed in `build/`.
+```bash
+make all      # Builds web console, host, and agent
+make host     # Builds only the web console and Go host
+```
+
+**Deploying the Host:**
+1. Copy `build/zigprobe-host` to your server.
+2. Execute the binary. It serves both the API and the embedded React frontend.
+
+**Deploying the Agent:**
+The Zig agent is designed to fail fast on disconnects. Use the provided systemd service to handle reconnects.
+1. Copy `build/zigprobe-agent` to `/usr/local/bin/`.
+2. Create your config at `/etc/zigprobe/agent.json`.
+3. Install and start the service:
+```bash
+cp deploy/zigprobe-agent.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now zigprobe-agent
+```
+
 ## Quick Start & Development
 
 ### Host (Go Control Plane)
