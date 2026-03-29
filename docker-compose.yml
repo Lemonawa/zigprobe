@@ -1,0 +1,16 @@
+version: '3.8'
+services:
+  zigprobe:
+    image: ghcr.io/yourusername/zigprobe-host:latest
+    # build: .
+    container_name: zigprobe-host
+    restart: always
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - ZIGPROBE_ADMIN_USER=admin
+      - ZIGPROBE_ADMIN_PASS=admin123!
+      - ZIGPROBE_AGENT_TOKEN=agent-secret
+      - ZIGPROBE_ADDR=:8080
