@@ -5,3 +5,5 @@ agent/zig-out/
 *.db
 *.db-shm
 *.db-wal
+build/
+host/zigprobe-host
