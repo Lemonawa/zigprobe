@@ -1,0 +1,21 @@
+[Unit]
+Description=Zigprobe Agent
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/zigprobe-agent /etc/zigprobe/agent.json
+Restart=always
+RestartSec=5
+
+# Limit capabilities, but give enough for monitoring and tasks if required
+# CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_PTRACE
+# AmbientCapabilities=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_PTRACE
+
+StandardOutput=syslog
+StandardError=syslog
+SyslogIdentifier=zigprobe-agent
+
+[Install]
+WantedBy=multi-user.target

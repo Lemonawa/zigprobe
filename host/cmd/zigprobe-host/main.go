@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"embed"
 	"log"
 	"net/http"
 	"os"
@@ -9,12 +10,16 @@ import (
 	"zigprobe/host/internal/app"
 )
 
+//go:embed dist/*
+var distFS embed.FS
+
 func main() {
 	cfg := app.Config{
 		DBPath:     envOr("ZIGPROBE_DB_PATH", "zigprobe.db"),
 		AdminUser:  envOr("ZIGPROBE_ADMIN_USER", "admin"),
 		AdminPass:  envOr("ZIGPROBE_ADMIN_PASS", "admin123!"),
 		AgentToken: envOr("ZIGPROBE_AGENT_TOKEN", "agent-secret"),
+		StaticFS:   distFS,
 	}
 	application, err := app.New(context.Background(), cfg)
 	if err != nil {

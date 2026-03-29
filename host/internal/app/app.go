@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -27,6 +28,7 @@ type Config struct {
 	AdminUser  string
 	AdminPass  string
 	AgentToken string
+	StaticFS   fs.FS
 }
 
 type App struct {
@@ -143,6 +145,36 @@ func (a *App) routes() {
 	mux.HandleFunc("/ws/agent", a.handleAgentWS)
 	mux.HandleFunc("/ws/app", a.handleAppWS)
 	mux.HandleFunc("/ws/terminal/", a.handleTerminalWS)
+
+	if a.cfg.StaticFS != nil {
+		fsys, err := fs.Sub(a.cfg.StaticFS, "dist")
+		if err == nil {
+			fileServer := http.FileServer(http.FS(fsys))
+			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
+					http.NotFound(w, r)
+					return
+				}
+
+				path := r.URL.Path
+				if path == "/" {
+					path = "index.html"
+				} else {
+					path = strings.TrimPrefix(path, "/")
+				}
+
+				f, err := fsys.Open(path)
+				if err != nil {
+					// Fallback to index.html for SPA
+					r.URL.Path = "/"
+				} else {
+					f.Close()
+				}
+				fileServer.ServeHTTP(w, r)
+			})
+		}
+	}
+
 	a.mux = mux
 }
 
